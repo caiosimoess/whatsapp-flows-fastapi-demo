@@ -1,0 +1,28 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+
+# Test & linter caches
+.pytest_cache/
+.coverage
+.mypy_cache/
+.ruff_cache/
+
+# OS metadata
+.DS_Store
+
+# Environment files & secrets
+.env
+.env.*
+!.env.example
+
+# Keys & certificates
+*.pem
+*.key
+*.crt
+*.p12

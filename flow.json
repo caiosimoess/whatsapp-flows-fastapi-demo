@@ -1,0 +1,629 @@
+{
+  "version": "7.3",
+  "data_api_version": "3.0",
+  "routing_model": {
+    "welcome_menu": ["cpf_input", "intake_form", "completed"],
+    "cpf_input": ["password_input", "cpf_retry"],
+    "cpf_retry": ["password_input", "completed"],
+    "password_input": ["member_menu", "forgot_password"],
+    "forgot_password": ["password_reset_input"],
+    "password_reset_input": ["member_menu", "completed"],
+    "member_menu": ["upload_doc", "completed"],
+    "intake_form": ["upload_doc"],
+    "upload_doc": ["completed"],
+    "completed": []
+  },
+  "screens": [
+    {
+      "id": "welcome_menu",
+      "title": "Welcome",
+      "data": {
+        "menu_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          },
+          "__example__": [
+            {
+              "id": "member_area",
+              "title": "Member Area",
+              "description": "Sign in with your CPF and password"
+            },
+            {
+              "id": "document_intake",
+              "title": "Document Intake",
+              "description": "Submit your details and upload documents"
+            },
+            {
+              "id": "priority_support",
+              "title": "Priority Support",
+              "description": "Connect directly with a specialist"
+            }
+          ]
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "welcome_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "How can we help today?"
+              },
+              {
+                "type": "RadioButtonsGroup",
+                "name": "menu_choice",
+                "label": "Choose an option",
+                "required": true,
+                "data-source": "${data.menu_options}"
+              },
+              {
+                "type": "Footer",
+                "label": "Continue",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "menu_choice": "${form.menu_choice}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cpf_input",
+      "title": "Member Login",
+      "data": {
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "cpf_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Enter your CPF"
+              },
+              {
+                "type": "TextInput",
+                "name": "cpf",
+                "label": "CPF",
+                "input-type": "text",
+                "required": true,
+                "helper-text": "For testing, enter CPF 123.456.789-00."
+              },
+              {
+                "type": "Footer",
+                "label": "Continue",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "cpf": "${form.cpf}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cpf_retry",
+      "title": "CPF Not Found",
+      "data": {
+        "error_message": {
+          "type": "string",
+          "__example__": "CPF not found. Please verify your digits and try again."
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\",\"cpf_retry\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "cpf_retry_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Let's try again"
+              },
+              {
+                "type": "TextBody",
+                "text": "${data.error_message}"
+              },
+              {
+                "type": "TextInput",
+                "name": "cpf",
+                "label": "CPF",
+                "input-type": "text",
+                "required": true,
+                "helper-text": "For testing, enter CPF 123.456.789-00."
+              },
+              {
+                "type": "Footer",
+                "label": "Try Again",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "cpf": "${form.cpf}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "password_input",
+      "title": "Enter Password",
+      "data": {
+        "has_error": {
+          "type": "boolean",
+          "__example__": false
+        },
+        "error_message": {
+          "type": "string",
+          "__example__": ""
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\",\"password_input\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "password_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Enter your password"
+              },
+              {
+                "type": "If",
+                "condition": "${data.has_error}",
+                "then": [
+                  {
+                    "type": "TextBody",
+                    "text": "${data.error_message}"
+                  }
+                ]
+              },
+              {
+                "type": "TextInput",
+                "name": "password",
+                "label": "Password",
+                "input-type": "password",
+                "required": true,
+                "helper-text": "Demo password: 1234a"
+              },
+              {
+                "type": "EmbeddedLink",
+                "text": "Forgot my password",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "acao_senha": "forgot_password",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              },
+              {
+                "type": "Footer",
+                "label": "Sign In",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "password": "${form.password}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "forgot_password",
+      "title": "Password Recovery",
+      "data": {
+        "recovery_notice": {
+          "type": "string",
+          "__example__": "We have sent a password recovery email to your registered email address. Please follow the tutorial in that email before continuing."
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\",\"password_input\",\"forgot_password\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Check your email"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.recovery_notice}"
+          },
+          {
+            "type": "Footer",
+            "label": "I updated my password",
+            "on-click-action": {
+              "name": "navigate",
+              "next": {
+                "type": "screen",
+                "name": "password_reset_input"
+              },
+              "payload": {
+                "ctx": "${data.ctx}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "password_reset_input",
+      "title": "New Password",
+      "data": {
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\",\"password_input\",\"forgot_password\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "password_reset_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Enter your new password"
+              },
+              {
+                "type": "TextInput",
+                "name": "password",
+                "label": "Password",
+                "input-type": "password",
+                "required": true,
+                "helper-text": "Demo password: 1234a"
+              },
+              {
+                "type": "Footer",
+                "label": "Confirm",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "password": "${form.password}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "member_menu",
+      "title": "Member Menu",
+      "data": {
+        "menu_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          },
+          "__example__": [
+            {
+              "id": "billing_pix",
+              "title": "Billing (Pix Code)",
+              "description": "Receive an instant payment code"
+            },
+            {
+              "id": "upload_documents",
+              "title": "Upload Documents",
+              "description": "Attach PDF or image files securely"
+            },
+            {
+              "id": "cancellation",
+              "title": "Cancellation Request",
+              "description": "Talk to our retention team"
+            },
+            {
+              "id": "general_inquiry",
+              "title": "General Inquiry",
+              "description": "Speak with general member support"
+            }
+          ]
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"cpf_input\",\"password_input\",\"member_menu\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "member_menu_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Select a service"
+              },
+              {
+                "type": "RadioButtonsGroup",
+                "name": "menu_choice",
+                "label": "Available actions",
+                "required": true,
+                "data-source": "${data.menu_options}"
+              },
+              {
+                "type": "Footer",
+                "label": "Continue",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "menu_choice": "${form.menu_choice}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "intake_form",
+      "title": "Your Details",
+      "data": {
+        "has_error": {
+          "type": "boolean",
+          "__example__": false
+        },
+        "error_message": {
+          "type": "string",
+          "__example__": ""
+        },
+        "error_field": {
+          "type": "string",
+          "__example__": ""
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"intake_form\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "intake_details_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Submit your information"
+              },
+              {
+                "type": "If",
+                "condition": "${data.has_error}",
+                "then": [
+                  {
+                    "type": "TextBody",
+                    "text": "${data.error_message}"
+                  }
+                ]
+              },
+              {
+                "type": "TextInput",
+                "name": "full_name",
+                "label": "Full Name",
+                "input-type": "text",
+                "required": true
+              },
+              {
+                "type": "TextInput",
+                "name": "cpf",
+                "label": "CPF",
+                "input-type": "text",
+                "required": true,
+                "helper-text": "Valid CPF or demo 123.456.789-00."
+              },
+              {
+                "type": "TextInput",
+                "name": "postal_code",
+                "label": "Postal Code",
+                "input-type": "number",
+                "required": true,
+                "helper-text": "8 digits (example: 01310100)."
+              },
+              {
+                "type": "Footer",
+                "label": "Next",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "full_name": "${form.full_name}",
+                    "cpf": "${form.cpf}",
+                    "postal_code": "${form.postal_code}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "upload_doc",
+      "title": "Upload Documents",
+      "data": {
+        "has_error": {
+          "type": "boolean",
+          "__example__": false
+        },
+        "error_message": {
+          "type": "string",
+          "__example__": ""
+        },
+        "ctx": {
+          "type": "string",
+          "__example__": "{\"h\":[\"welcome_menu\",\"intake_form\",\"upload_doc\"]}"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "upload_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "Attach your documents"
+              },
+              {
+                "type": "If",
+                "condition": "${data.has_error}",
+                "then": [
+                  {
+                    "type": "TextBody",
+                    "text": "${data.error_message}"
+                  }
+                ]
+              },
+              {
+                "type": "DocumentPicker",
+                "name": "documents",
+                "label": "Select 1 to 2 files",
+                "description": "Accepted formats: PDF, JPEG, or PNG.",
+                "allowed-mime-types": [
+                  "application/pdf",
+                  "image/jpeg",
+                  "image/png"
+                ],
+                "min-uploaded-documents": 1,
+                "max-uploaded-documents": 2
+              },
+              {
+                "type": "Footer",
+                "label": "Submit",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "documents": "${form.documents}",
+                    "ctx": "${data.ctx}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "completed",
+      "title": "All Done",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "action": {
+          "type": "string",
+          "__example__": "billing_pix"
+        },
+        "routing_outcome": {
+          "type": "string",
+          "__example__": "send_payment_code"
+        },
+        "queue": {
+          "type": "string",
+          "__example__": "billing"
+        },
+        "summary": {
+          "type": "string",
+          "__example__": "Authenticated member requested an instant Pix payment code."
+        },
+        "screen_path": {
+          "type": "string",
+          "__example__": "welcome_menu > cpf_input > password_input > member_menu > completed"
+        },
+        "user_tax_id": {
+          "type": "string",
+          "__example__": "12345678900"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Request received"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.summary}"
+          },
+          {
+            "type": "Footer",
+            "label": "Finish",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "action": "${data.action}",
+                "routing_outcome": "${data.routing_outcome}",
+                "queue": "${data.queue}",
+                "summary": "${data.summary}",
+                "screen_path": "${data.screen_path}",
+                "user_tax_id": "${data.user_tax_id}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
