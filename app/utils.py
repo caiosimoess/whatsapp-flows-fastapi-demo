@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Sequence
 
@@ -155,3 +156,25 @@ def sanitize_filename(
     if not stem:
         stem = f"document_{index}"
     return f"{stem}{ext}"
+
+
+def sanitize_file_name_part(value: str | None, fallback: str = "User") -> str:
+    """Normalize a label/name fragment for safe Google Drive filenames."""
+    if not value:
+        return fallback
+    ascii_text = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-zA-Z0-9\s_-]+", " ", ascii_text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    return cleaned or fallback
+
+
+def format_current_date(dt: datetime | None = None) -> str:
+    """Format a date as ``DD/MM/YYYY`` for text summaries and Ficha Cadastral."""
+    current = dt if dt is not None else datetime.now(timezone.utc)
+    return current.strftime("%d/%m/%Y")
+
+
+def format_file_date(dt: datetime | None = None) -> str:
+    """Format a date as ``DD-MM-YYYY`` for filename-safe archival naming."""
+    current = dt if dt is not None else datetime.now(timezone.utc)
+    return current.strftime("%d-%m-%Y")

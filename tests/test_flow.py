@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
+import logging
 from pathlib import Path
 
 import httpx
 import pytest
 
-from app.clients import PostalCodeClient
+from app.clients import (
+    DRIVE_UPLOAD_URL,
+    GOOGLE_TOKEN_URL,
+    GoogleDriveClient,
+    GoogleDriveError,
+    PostalCodeClient,
+)
 from app.config import Settings
 from app.flow import TERMINAL_CONTRACT_KEYS, FlowCtx
 from app.utils import (
@@ -145,6 +154,51 @@ class TestApiTransportAndModes:
     async def test_missing_envelope_and_action_returns_422(self, asgi_client) -> None:
         resp = await asgi_client.post("/process", json={"foo": "bar"})
         assert resp.status_code == 422
+
+    def test_secure_settings_defaults(self) -> None:
+        defaults = Settings(_env_file=None)
+        assert defaults.allow_plaintext_debug is False
+        assert defaults.cors_allow_origins == []
+        assert defaults.max_password_attempts == 2
+        assert defaults.google_drive_enabled is False
+
+    async def test_hub_signature_enforcement(self, asgi_client) -> None:
+        secret = "meta-demo-secret"
+        app.state.settings = Settings(
+            _env_file=None,
+            allow_plaintext_debug=True,
+            meta_app_secret=secret,
+        )
+        raw_body = json.dumps({"action": "ping"}, separators=(",", ":")).encode("utf-8")
+
+        missing = await asgi_client.post(
+            "/process",
+            content=raw_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert missing.status_code == 403
+
+        invalid = await asgi_client.post(
+            "/process",
+            content=raw_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": "sha256=" + "0" * 64,
+            },
+        )
+        assert invalid.status_code == 403
+
+        digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        valid = await asgi_client.post(
+            "/process",
+            content=raw_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": f"sha256={digest}",
+            },
+        )
+        assert valid.status_code == 200
+        assert valid.json() == {"data": {"status": "active"}}
 
 
 class TestFeatureFlagsAndWelcomeMenu:
@@ -398,6 +452,62 @@ class TestMemberLoginJourney:
         assert (
             done["data"]["screen_path"]
             == "welcome_menu > cpf_input > password_input > member_menu > completed"
+        )
+
+    async def test_wrong_password_routes_to_support_after_two_attempts(
+        self, asgi_client, flow_simulator
+    ) -> None:
+        init = await _post_encrypted(asgi_client, flow_simulator, {"action": "INIT"})
+        cpf_screen = await _post_encrypted(
+            asgi_client,
+            flow_simulator,
+            {
+                "action": "data_exchange",
+                "screen": "welcome_menu",
+                "data": {"menu_choice": "member_area", "ctx": init["data"]["ctx"]},
+            },
+        )
+        pw_screen = await _post_encrypted(
+            asgi_client,
+            flow_simulator,
+            {
+                "action": "data_exchange",
+                "screen": "cpf_input",
+                "data": {"cpf": DEMO_CPF_DIGITS, "ctx": cpf_screen["data"]["ctx"]},
+            },
+        )
+        first_wrong = await _post_encrypted(
+            asgi_client,
+            flow_simulator,
+            {
+                "action": "data_exchange",
+                "screen": "password_input",
+                "data": {"password": "wrong-1", "ctx": pw_screen["data"]["ctx"]},
+            },
+        )
+        assert first_wrong["screen"] == "password_input"
+        assert first_wrong["data"]["has_error"] is True
+        assert json.loads(first_wrong["data"]["ctx"])["pa"] == 1
+
+        second_wrong = await _post_encrypted(
+            asgi_client,
+            flow_simulator,
+            {
+                "action": "data_exchange",
+                "screen": "password_input",
+                "data": {"password": "wrong-2", "ctx": first_wrong["data"]["ctx"]},
+            },
+        )
+        _assert_terminal_contract(
+            second_wrong,
+            expected_action="login_support",
+            expected_outcome="human_handoff",
+            expected_queue="support_access",
+            expected_tax_id=DEMO_CPF_DIGITS,
+        )
+        assert (
+            second_wrong["data"]["screen_path"]
+            == "welcome_menu > cpf_input > password_input > completed"
         )
 
     async def test_forgot_password_recovery_and_failure_fallback(
@@ -663,6 +773,7 @@ class TestIntakeFormAndDocumentUpload:
         media_simulator,
         media_registry,
         storage_client,
+        caplog,
     ) -> None:
         upload = media_simulator.encrypt_media(
             b"%PDF-1.4\nsecret",
@@ -672,22 +783,26 @@ class TestIntakeFormAndDocumentUpload:
         corrupted[2] ^= 0xFF
         media_registry[upload.cdn_url] = bytes(corrupted)
 
-        resp = await _post_encrypted(
-            asgi_client,
-            flow_simulator,
-            {
-                "action": "data_exchange",
-                "screen": "upload_doc",
-                "data": {
-                    "documents": [upload.to_document_picker_item()],
-                    "ctx": json.dumps({"h": ["welcome_menu", "intake_form", "upload_doc"]}),
+        with caplog.at_level(logging.WARNING, logger="app.flow"):
+            resp = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "upload_doc",
+                    "data": {
+                        "documents": [upload.to_document_picker_item()],
+                        "ctx": json.dumps({"h": ["welcome_menu", "intake_form", "upload_doc"]}),
+                    },
                 },
-            },
-        )
+            )
         assert resp["screen"] == "upload_doc"
         assert resp["data"]["has_error"] is True
-        assert "sha-256" in resp["data"]["error_message"].lower()
+        assert "sha-256" not in resp["data"]["error_message"].lower()
+        assert "could not process the uploaded document" in resp["data"]["error_message"].lower()
+        assert any("sha-256" in record.message.lower() for record in caplog.records)
         assert storage_client.documents == []
+        assert storage_client.fichas == []
 
     async def test_member_menu_upload_documents_reuses_upload_screen(
         self,
@@ -763,6 +878,231 @@ class TestIntakeFormAndDocumentUpload:
             expected_tax_id=DEMO_CPF_DIGITS,
         )
         assert len(storage_client.documents) == 1
+
+
+class TestGoogleDriveIntegration:
+    async def test_upload_doc_sends_ficha_and_documents_to_google_drive(
+        self,
+        asgi_client,
+        flow_simulator,
+        media_simulator,
+        storage_client,
+    ) -> None:
+        pdf_bytes = b"%PDF-1.4\n% intake contract\n"
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"photo-bytes"
+        pdf_upload = media_simulator.encrypt_media(
+            pdf_bytes,
+            cdn_url="https://cdn.whatsapp.example.test/media/drive-1",
+            file_name="contract.pdf",
+            mime_type="application/pdf",
+        )
+        png_upload = media_simulator.encrypt_media(
+            png_bytes,
+            cdn_url="https://cdn.whatsapp.example.test/media/drive-2",
+            file_name="id.png",
+            mime_type="image/png",
+        )
+        cdn_files = {
+            pdf_upload.cdn_url: pdf_upload.encrypted_with_hmac,
+            png_upload.cdn_url: png_upload.encrypted_with_hmac,
+        }
+
+        token_calls = 0
+        drive_uploads: list[tuple[str, bytes, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal token_calls
+            url = str(request.url)
+            if url == "https://postal-lookup.example.test/postal-codes/01310100":
+                return httpx.Response(
+                    200,
+                    json={
+                        "city": "Sao Paulo",
+                        "state": "SP",
+                        "neighborhood": "Bela Vista",
+                        "street": "Avenida Paulista",
+                    },
+                )
+            if url in cdn_files:
+                return httpx.Response(200, content=cdn_files[url])
+            if url == GOOGLE_TOKEN_URL:
+                token_calls += 1
+                body_text = request.content.decode("utf-8")
+                assert "grant_type=refresh_token" in body_text
+                assert "client_id=demo-client-id" in body_text
+                return httpx.Response(200, json={"access_token": "mock-access-token"})
+            if url.startswith(DRIVE_UPLOAD_URL):
+                assert request.headers["authorization"] == "Bearer mock-access-token"
+                assert "uploadType=multipart" in url
+                raw = request.content
+                header_part = raw.split(b"\r\n\r\n", 2)[1]
+                meta = json.loads(header_part.split(b"\r\n--", 1)[0].decode("utf-8"))
+                drive_uploads.append((meta["name"], raw, request.headers["content-type"]))
+                assert meta["parents"] == ["folder-123"]
+                return httpx.Response(
+                    200,
+                    json={"id": f"file-{len(drive_uploads)}", "name": meta["name"]},
+                )
+            return httpx.Response(404)
+
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        previous_http = app.state.http_client
+        app.state.http_client = mock_http
+        app.state.settings = Settings(
+            _env_file=None,
+            google_client_id="demo-client-id",
+            google_client_secret="demo-client-secret",
+            google_refresh_token="demo-refresh-token",
+            google_drive_folder_id="folder-123",
+        )
+        try:
+            init = await _post_encrypted(asgi_client, flow_simulator, {"action": "INIT"})
+            intake = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "welcome_menu",
+                    "data": {"menu_choice": "document_intake", "ctx": init["data"]["ctx"]},
+                },
+            )
+            upload_screen = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "intake_form",
+                    "data": {
+                        "full_name": "Maria Souza",
+                        "cpf": "529.982.247-25",
+                        "postal_code": "01310100",
+                        "ctx": intake["data"]["ctx"],
+                    },
+                },
+            )
+            done = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "upload_doc",
+                    "data": {
+                        "documents": [
+                            pdf_upload.to_document_picker_item(),
+                            png_upload.to_document_picker_item(),
+                        ],
+                        "ctx": upload_screen["data"]["ctx"],
+                    },
+                },
+            )
+        finally:
+            app.state.http_client = previous_http
+            await mock_http.aclose()
+
+        _assert_terminal_contract(
+            done,
+            expected_action="document_submitted",
+            expected_outcome="human_handoff",
+            expected_queue="onboarding",
+            expected_tax_id="52998224725",
+        )
+        assert token_calls == 1
+        assert len(drive_uploads) == 3
+
+        ficha_name, ficha_raw, ficha_ct = drive_uploads[0]
+        assert ficha_name.endswith(" - Ficha Cadastral.txt")
+        assert ficha_name.startswith("DOCUMENT INTAKE - 52998224725 - Maria Souza - ")
+        assert "multipart/related; boundary=" in ficha_ct
+        ficha_decoded = ficha_raw.decode("utf-8")
+        assert "\r\n" in ficha_decoded
+        assert "DOCUMENT INTAKE - FICHA CADASTRAL" in ficha_decoded
+        assert "Nome completo: Maria Souza" in ficha_decoded
+        assert "CPF: 52998224725" in ficha_decoded
+        assert "CEP: 01310100" in ficha_decoded
+        assert "Rua/Avenida: Avenida Paulista" in ficha_decoded
+        assert "Bairro: Bela Vista" in ficha_decoded
+        assert "Cidade: Sao Paulo" in ficha_decoded
+        assert "Estado: SP" in ficha_decoded
+
+        assert drive_uploads[1][0].endswith(" - Documento (1).pdf")
+        assert pdf_bytes in drive_uploads[1][1]
+        assert drive_uploads[2][0].endswith(" - Documento (2).png")
+        assert png_bytes in drive_uploads[2][1]
+
+        assert len(storage_client.documents) == 2
+        assert len(storage_client.fichas) == 1
+
+    async def test_upload_doc_handles_google_drive_error_generically(
+        self,
+        asgi_client,
+        flow_simulator,
+        media_simulator,
+        storage_client,
+    ) -> None:
+        upload = media_simulator.encrypt_media(
+            b"%PDF-1.4\nhello",
+            cdn_url="https://cdn.whatsapp.example.test/media/drive-err",
+            file_name="doc.pdf",
+            mime_type="application/pdf",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == upload.cdn_url:
+                return httpx.Response(200, content=upload.encrypted_with_hmac)
+            if url == GOOGLE_TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok"})
+            if url.startswith(DRIVE_UPLOAD_URL):
+                return httpx.Response(500, text="internal secret stack trace")
+            return httpx.Response(404)
+
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        previous_http = app.state.http_client
+        app.state.http_client = mock_http
+        app.state.settings = Settings(
+            _env_file=None,
+            google_client_id="cid",
+            google_client_secret="csec",
+            google_refresh_token="rtok",
+        )
+        try:
+            resp = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "upload_doc",
+                    "data": {
+                        "documents": [upload.to_document_picker_item()],
+                        "ctx": json.dumps({"h": ["welcome_menu", "intake_form", "upload_doc"]}),
+                    },
+                },
+            )
+        finally:
+            app.state.http_client = previous_http
+            await mock_http.aclose()
+
+        assert resp["screen"] == "upload_doc"
+        assert resp["data"]["has_error"] is True
+        assert "stack trace" not in resp["data"]["error_message"].lower()
+        assert "could not save your documents" in resp["data"]["error_message"].lower()
+        assert storage_client.documents == []
+        assert storage_client.fichas == []
+
+    async def test_google_drive_client_raises_on_oauth_failure(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"error": "invalid_grant"})
+
+        settings = Settings(
+            _env_file=None,
+            google_client_id="cid",
+            google_client_secret="csec",
+            google_refresh_token="bad",
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = GoogleDriveClient(http_client=http_client, settings=settings)
+            with pytest.raises(GoogleDriveError, match="401"):
+                await client.get_access_token()
 
 
 class TestViaCepPostalCodeClient:
@@ -969,3 +1309,23 @@ class TestFlowSchemaAndRepoHygiene:
             and (path.suffix == ".pem" or path.name == ".env")
         ]
         assert forbidden == []
+
+    def test_no_proprietary_client_references_present(self) -> None:
+        forbidden_tokens = ("apcd", "b1cloud", "crosp")
+        checked_suffixes = {".py", ".md", ".json", ".yml", ".yaml", ".example"}
+        matches: list[str] = []
+        for path in REPO_ROOT.rglob("*"):
+            if (
+                not path.is_file()
+                or ".venv" in path.parts
+                or ".git" in path.parts
+                or "__pycache__" in path.parts
+                or path.name == "test_flow.py"
+            ):
+                continue
+            if path.suffix in checked_suffixes or path.name == ".env.example":
+                text = path.read_text(encoding="utf-8").lower()
+                for token in forbidden_tokens:
+                    if token in text:
+                        matches.append(f"{path.relative_to(REPO_ROOT)}:{token}")
+        assert matches == []

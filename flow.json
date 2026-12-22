@@ -5,7 +5,7 @@
     "welcome_menu": ["cpf_input", "intake_form", "completed"],
     "cpf_input": ["password_input", "cpf_retry"],
     "cpf_retry": ["password_input", "completed"],
-    "password_input": ["member_menu", "forgot_password"],
+    "password_input": ["member_menu", "forgot_password", "completed"],
     "forgot_password": ["password_reset_input"],
     "password_reset_input": ["member_menu", "completed"],
     "member_menu": ["upload_doc", "completed"],

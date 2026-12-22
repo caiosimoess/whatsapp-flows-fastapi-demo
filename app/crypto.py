@@ -190,3 +190,25 @@ def decrypt_flow_media(
         raise ValueError("Decrypted media plaintext SHA-256 hash mismatch.")
 
     return plaintext
+
+
+def verify_hub_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    app_secret: str,
+) -> bool:
+    """Verify Meta's ``X-Hub-Signature-256`` HMAC-SHA256 webhook signature header."""
+    if not signature_header or not isinstance(signature_header, str) or not app_secret:
+        return False
+
+    cleaned = signature_header.strip().lower()
+    if not cleaned.startswith("sha256="):
+        return False
+
+    expected_digest = hmac.new(
+        app_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    expected = f"sha256={expected_digest}"
+    return hmac.compare_digest(expected, cleaned)

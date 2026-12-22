@@ -23,6 +23,7 @@ from app.crypto import (
     flip_iv,
     load_private_key,
     normalize_pem,
+    verify_hub_signature,
 )
 
 
@@ -230,3 +231,31 @@ class TestMediaDecryptionAndIntegrity:
         enc = AESGCM(aes_key).encrypt(iv, json.dumps([1, 2, 3]).encode("utf-8"), None)
         with pytest.raises(ValueError, match="JSON object"):
             decrypt_flow_payload(aes_key, iv, base64.b64encode(enc).decode("ascii"))
+
+
+class TestHubSignatureVerification:
+    def test_valid_hub_signature_passes(self) -> None:
+        raw_body = b'{"action":"ping"}'
+        secret = "test-app-secret"
+        digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        header = f"sha256={digest}"
+        assert verify_hub_signature(raw_body, header, secret) is True
+        assert verify_hub_signature(raw_body, header.upper(), secret) is True
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            None,
+            "",
+            "invalid",
+            "sha1=abcdef",
+            "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+    )
+    def test_invalid_or_missing_hub_signature_fails(self, header: str | None) -> None:
+        assert verify_hub_signature(b'{"action":"ping"}', header, "test-app-secret") is False
+
+    def test_wrong_secret_fails(self) -> None:
+        raw_body = b'{"action":"ping"}'
+        digest = hmac.new(b"secret-a", raw_body, hashlib.sha256).hexdigest()
+        assert verify_hub_signature(raw_body, f"sha256={digest}", "secret-b") is False

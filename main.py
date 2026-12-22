@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -13,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.clients import (
+    GoogleDriveClient,
     InMemoryDocumentStorageClient,
     MediaDownloadClient,
     PostalCodeClient,
@@ -23,6 +25,7 @@ from app.crypto import (
     decrypt_flow_payload,
     encrypt_response,
     load_private_key,
+    verify_hub_signature,
 )
 from app.flow import handle_logic
 
@@ -91,9 +94,22 @@ def create_app() -> FastAPI:
     async def process_flow(request: Request):
         """Process encrypted Meta WhatsApp Flows requests or plaintext debug payloads."""
         current = _resolve_settings(request)
+        raw_body = await request.body()
+
+        app_secret = current.meta_app_secret.strip()
+        if app_secret and not verify_hub_signature(
+            raw_body,
+            request.headers.get("X-Hub-Signature-256"),
+            app_secret,
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Invalid X-Hub-Signature-256 signature."},
+            )
+
         try:
-            body = await request.json()
-        except ValueError:
+            body = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             return JSONResponse(
                 status_code=422,
                 content={"detail": "Request body must be valid JSON."},
@@ -112,6 +128,7 @@ def create_app() -> FastAPI:
             base_url=current.postal_code_api_base_url,
         )
         media_client = MediaDownloadClient(http_client=http_client)
+        drive_client = GoogleDriveClient(http_client=http_client, settings=current)
 
         if all(key in body for key in ENCRYPTED_ENVELOPE_KEYS):
             private_key = getattr(request.app.state, "private_key", None)
@@ -153,6 +170,7 @@ def create_app() -> FastAPI:
                     postal_client=postal_client,
                     media_client=media_client,
                     storage_client=storage_client,
+                    drive_client=drive_client,
                 )
             except ValueError as exc:
                 return PlainTextResponse(content=str(exc), status_code=400)
@@ -173,6 +191,7 @@ def create_app() -> FastAPI:
                     postal_client=postal_client,
                     media_client=media_client,
                     storage_client=storage_client,
+                    drive_client=drive_client,
                 )
             except ValueError as exc:
                 return JSONResponse(status_code=400, content={"detail": str(exc)})

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import logging
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from app.clients import (
+    GoogleDriveClient,
+    GoogleDriveError,
     InMemoryDocumentStorageClient,
     MediaDownloadClient,
     MediaDownloadError,
@@ -21,11 +25,17 @@ from app.utils import (
     append_screen,
     clean_cpf,
     clean_postal_code,
+    detect_safe_extension,
+    format_current_date,
+    format_file_date,
     is_valid_cpf,
     is_valid_postal_code,
     normalize_queue,
+    sanitize_file_name_part,
     screen_path,
 )
+
+logger = logging.getLogger(__name__)
 
 VALID_ROUTING_OUTCOMES = frozenset(
     {"human_handoff", "send_payment_code", "migrate_flow", "close"}
@@ -52,6 +62,9 @@ class FlowCtx:
     full_name: str = ""
     postal_code: str = ""
     address_summary: str = ""
+    street: str = ""
+    neighborhood: str = ""
+    password_attempts: int = 0
 
     @classmethod
     def from_payload(
@@ -76,12 +89,23 @@ class FlowCtx:
         raw_history = parsed.get("h") or parsed.get("history")
         history = list(raw_history) if isinstance(raw_history, list) else []
 
+        raw_attempts = parsed.get("pa")
+        if raw_attempts is None:
+            raw_attempts = parsed.get("password_attempts", 0)
+        try:
+            password_attempts = max(0, int(raw_attempts))
+        except (TypeError, ValueError):
+            password_attempts = 0
+
         ctx = cls(
             history=history,
             user_tax_id=clean_cpf(parsed.get("u") or parsed.get("user_tax_id")),
             full_name=str(parsed.get("n") or parsed.get("full_name") or "").strip(),
             postal_code=clean_postal_code(parsed.get("p") or parsed.get("postal_code")),
             address_summary=str(parsed.get("a") or parsed.get("address_summary") or "").strip(),
+            street=str(parsed.get("st") or parsed.get("street") or "").strip(),
+            neighborhood=str(parsed.get("nb") or parsed.get("neighborhood") or "").strip(),
+            password_attempts=password_attempts,
         )
         if current_screen:
             ctx.visit(current_screen)
@@ -100,6 +124,9 @@ class FlowCtx:
             "n": self.full_name,
             "p": self.postal_code,
             "a": self.address_summary,
+            "st": self.street,
+            "nb": self.neighborhood,
+            "pa": self.password_attempts,
         }
         return json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
 
@@ -252,11 +279,53 @@ def _upload_doc_response(
     }
 
 
+def build_ficha_cadastral(
+    ctx: FlowCtx,
+    *,
+    request_date: str,
+    uploaded_files: Sequence[str],
+) -> str:
+    """Build a structured CRLF-delimited ``Ficha Cadastral.txt`` summary."""
+    city_state = ctx.address_summary or ""
+    city, state = ("", "")
+    if "/" in city_state:
+        city, state = (part.strip() for part in city_state.split("/", 1))
+    else:
+        city = city_state.strip()
+
+    lines = [
+        "DOCUMENT INTAKE - FICHA CADASTRAL",
+        f"Data da solicitação: {request_date}",
+        "----------------------------------------",
+        "DADOS PESSOAIS:",
+        f"Nome completo: {ctx.full_name or 'Não informado'}",
+        f"CPF: {ctx.user_tax_id or 'Não informado'}",
+        "----------------------------------------",
+        "ENDEREÇO INFORMADO:",
+        f"CEP: {ctx.postal_code or 'Não informado'}",
+        f"Rua/Avenida: {ctx.street or 'Não informado'}",
+        f"Bairro: {ctx.neighborhood or 'Não informado'}",
+        f"Cidade: {city or 'Não informado'}",
+        f"Estado: {state or 'Não informado'}",
+        "----------------------------------------",
+        "DOCUMENTOS ENVIADOS:",
+    ]
+    if uploaded_files:
+        for file_label in uploaded_files:
+            lines.append(f"- {file_label}")
+    else:
+        lines.append("- Nenhum documento listado")
+    return "\r\n".join(lines)
+
+
 async def _handle_upload_doc(
     data: Mapping[str, Any],
     ctx: FlowCtx,
     media_client: MediaDownloadClient,
     storage_client: InMemoryDocumentStorageClient,
+    *,
+    settings: Settings | None = None,
+    drive_client: GoogleDriveClient | None = None,
 ) -> dict[str, Any]:
     documents = data.get("documents")
     if not isinstance(documents, list) or not (1 <= len(documents) <= 2):
@@ -266,7 +335,7 @@ async def _handle_upload_doc(
             error_message="Please upload between 1 and 2 supported documents.",
         )
 
-    stored_names: list[str] = []
+    decrypted_items: list[tuple[Mapping[str, Any], bytes, str, str]] = []
     for item in documents:
         if not isinstance(item, Mapping):
             return _upload_doc_response(
@@ -300,12 +369,59 @@ async def _handle_upload_doc(
                 encrypted_with_hmac=encrypted_bytes,
             )
         except (MediaDownloadError, ValueError) as exc:
+            logger.warning("Failed to verify or decrypt uploaded document: %s", exc)
             return _upload_doc_response(
                 ctx,
                 has_error=True,
-                error_message=f"Could not verify or decrypt uploaded document: {exc}",
+                error_message="Could not process the uploaded document. Please verify the file and try again.",
             )
 
+        raw_file_name = item.get("file_name") if isinstance(item.get("file_name"), str) else None
+        raw_mime_type = item.get("mime_type") if isinstance(item.get("mime_type"), str) else None
+        extension = detect_safe_extension(
+            file_name=raw_file_name,
+            content=plaintext,
+            mime_type=raw_mime_type,
+        )
+        mime_type = raw_mime_type or "application/octet-stream"
+        decrypted_items.append((item, plaintext, extension, mime_type))
+
+    base_name = (
+        f"DOCUMENT INTAKE - {ctx.user_tax_id or 'anonymous'} - "
+        f"{sanitize_file_name_part(ctx.full_name or 'Demo User')} - {format_file_date()}"
+    )
+    drive_docs: list[tuple[bytes, str, str]] = [
+        (plaintext, extension, mime_type) for _, plaintext, extension, mime_type in decrypted_items
+    ]
+    total_docs = len(drive_docs)
+    drive_file_names = [
+        f"{base_name} - Documento{f' ({idx + 1})' if total_docs > 1 else ''}{extension}"
+        for idx, (_, extension, _) in enumerate(drive_docs)
+    ]
+    ficha_file_name = f"{base_name} - Ficha Cadastral.txt"
+    ficha_text = build_ficha_cadastral(
+        ctx,
+        request_date=format_current_date(),
+        uploaded_files=drive_file_names,
+    )
+
+    if drive_client is not None and settings is not None and settings.google_drive_enabled:
+        try:
+            await drive_client.upload_intake_bundle(
+                base_name=base_name,
+                ficha_text=ficha_text,
+                documents=drive_docs,
+            )
+        except GoogleDriveError:
+            logger.exception("Failed to upload documents to Google Drive")
+            return _upload_doc_response(
+                ctx,
+                has_error=True,
+                error_message="Could not save your documents right now. Please try again.",
+            )
+
+    stored_names: list[str] = []
+    for item, plaintext, _, mime_type in decrypted_items:
         summary = (
             f"Uploaded {item.get('file_name') or 'document'} "
             f"for {ctx.full_name or ctx.user_tax_id or 'demo user'}."
@@ -313,11 +429,18 @@ async def _handle_upload_doc(
         stored = await storage_client.store_document(
             file_name=item.get("file_name") if isinstance(item.get("file_name"), str) else None,
             content=plaintext,
-            mime_type=item.get("mime_type") if isinstance(item.get("mime_type"), str) else None,
+            mime_type=mime_type,
             user_tax_id=ctx.user_tax_id,
             summary=summary,
         )
         stored_names.append(stored.file_name)
+
+    await storage_client.store_ficha(
+        file_name=ficha_file_name,
+        content_text=ficha_text,
+        user_tax_id=ctx.user_tax_id,
+        summary=f"Intake ficha cadastral for {ctx.full_name or ctx.user_tax_id or 'demo user'}.",
+    )
 
     count = len(stored_names)
     files_label = ", ".join(stored_names)
@@ -336,6 +459,7 @@ async def handle_logic(
     postal_client: PostalCodeClient,
     media_client: MediaDownloadClient,
     storage_client: InMemoryDocumentStorageClient,
+    drive_client: GoogleDriveClient | None = None,
 ) -> dict[str, Any]:
     """Execute the stateless WhatsApp Flows state machine for a decrypted request."""
     action = payload.get("action")
@@ -420,8 +544,17 @@ async def handle_logic(
                     "ctx": ctx.to_token(),
                 },
             }
-        if str(data.get("password", "")) == DEMO_PASSWORD:
+        if hmac.compare_digest(str(data.get("password", "")), DEMO_PASSWORD):
+            ctx.password_attempts = 0
             return _member_menu_response(ctx, settings)
+        ctx.password_attempts += 1
+        if ctx.password_attempts >= settings.max_password_attempts:
+            return ctx.completed(
+                action="login_support",
+                routing_outcome="human_handoff",
+                queue="support_access",
+                summary="Maximum password attempts exceeded; routing to human access support.",
+            )
         return {
             "screen": "password_input",
             "data": {
@@ -440,7 +573,8 @@ async def handle_logic(
             )
             ctx.visit("password_reset_input")
 
-        if str(data.get("password", "")) == DEMO_PASSWORD:
+        if hmac.compare_digest(str(data.get("password", "")), DEMO_PASSWORD):
+            ctx.password_attempts = 0
             return _member_menu_response(ctx, settings)
         return ctx.completed(
             action="login_support",
@@ -506,11 +640,12 @@ async def handle_logic(
         try:
             lookup = await postal_client.lookup_postal_code(postal_digits)
         except PostalCodeServiceError as exc:
+            logger.warning("Postal code lookup failed: %s", exc)
             return _intake_form_response(
                 ctx,
                 has_error=True,
                 error_field="postal_code",
-                error_message=str(exc),
+                error_message="Unable to validate postal code right now. Please try again shortly.",
             )
 
         if lookup is None:
@@ -525,9 +660,18 @@ async def handle_logic(
         ctx.user_tax_id = cpf_digits
         ctx.postal_code = postal_digits
         ctx.address_summary = f"{lookup.city}/{lookup.state}"
+        ctx.street = lookup.street
+        ctx.neighborhood = lookup.neighborhood
         return _upload_doc_response(ctx)
 
     if screen == "upload_doc":
-        return await _handle_upload_doc(data, ctx, media_client, storage_client)
+        return await _handle_upload_doc(
+            data,
+            ctx,
+            media_client,
+            storage_client,
+            settings=settings,
+            drive_client=drive_client,
+        )
 
     raise ValueError(f"Unsupported flow screen: {screen!r}.")
