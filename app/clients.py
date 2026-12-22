@@ -32,11 +32,27 @@ class PostalCodeResult:
 
 
 class PostalCodeClient:
-    """Example async client demonstrating decoupled httpx.AsyncClient usage."""
+    """Example async client demonstrating decoupled httpx.AsyncClient usage.
+
+    Supports both base URLs (``{base_url}/postal-codes/{digits}``) and URL templates
+    containing ``{cep}``, ``{{cep}}``, ``{postal_code}``, or ``{{postal_code}}``
+    (for example ``https://viacep.com.br/ws/{cep}/json/``), automatically mapping
+    ViaCEP response fields (``localidade``, ``uf``, ``bairro``, ``logradouro``, ``erro``).
+    """
+
+    _URL_PLACEHOLDERS = ("{{cep}}", "{cep}", "{{postal_code}}", "{postal_code}")
 
     def __init__(self, http_client: httpx.AsyncClient, base_url: str) -> None:
         self._http_client = http_client
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url.strip()
+
+    def _build_url(self, digits: str) -> str:
+        if any(placeholder in self._base_url for placeholder in self._URL_PLACEHOLDERS):
+            url = self._base_url
+            for placeholder in self._URL_PLACEHOLDERS:
+                url = url.replace(placeholder, digits)
+            return url
+        return f"{self._base_url.rstrip('/')}/postal-codes/{digits}"
 
     async def lookup_postal_code(self, postal_code: str) -> PostalCodeResult | None:
         """Look up an 8-digit postal code; return None when not found."""
@@ -44,7 +60,7 @@ class PostalCodeClient:
         if len(digits) != 8:
             return None
 
-        url = f"{self._base_url}/postal-codes/{digits}"
+        url = self._build_url(digits)
         try:
             response = await self._http_client.get(url)
         except httpx.HTTPError as exc:
@@ -62,11 +78,15 @@ class PostalCodeClient:
         except ValueError as exc:
             raise PostalCodeServiceError("Postal code lookup returned invalid JSON.") from exc
 
-        if not isinstance(data, dict) or data.get("not_found") is True:
+        if (
+            not isinstance(data, dict)
+            or data.get("not_found") is True
+            or data.get("erro") in (True, "true", "True")
+        ):
             return None
 
-        city = str(data.get("city", "")).strip()
-        state = str(data.get("state", "")).strip()
+        city = str(data.get("city") or data.get("localidade") or "").strip()
+        state = str(data.get("state") or data.get("uf") or "").strip()
         if not city or not state:
             raise PostalCodeServiceError("Postal code lookup response is missing city or state.")
 
@@ -74,8 +94,8 @@ class PostalCodeClient:
             postal_code=digits,
             city=city,
             state=state,
-            neighborhood=str(data.get("neighborhood", "")).strip(),
-            street=str(data.get("street", "")).strip(),
+            neighborhood=str(data.get("neighborhood") or data.get("bairro") or "").strip(),
+            street=str(data.get("street") or data.get("logradouro") or "").strip(),
         )
 
 

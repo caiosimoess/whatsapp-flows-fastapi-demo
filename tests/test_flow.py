@@ -6,8 +6,10 @@ import base64
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
+from app.clients import PostalCodeClient
 from app.config import Settings
 from app.flow import TERMINAL_CONTRACT_KEYS, FlowCtx
 from app.utils import (
@@ -761,6 +763,130 @@ class TestIntakeFormAndDocumentUpload:
             expected_tax_id=DEMO_CPF_DIGITS,
         )
         assert len(storage_client.documents) == 1
+
+
+class TestViaCepPostalCodeClient:
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "https://viacep.com.br/ws/{cep}/json/",
+            "https://viacep.com.br/ws/{{cep}}/json/",
+            "https://viacep.com.br/ws/{postal_code}/json/",
+            "https://viacep.com.br/ws/{{postal_code}}/json/",
+        ],
+    )
+    async def test_viacep_url_templates_and_field_mapping(self, template: str) -> None:
+        requested_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(
+                200,
+                json={
+                    "cep": "01310-100",
+                    "logradouro": "Avenida Paulista",
+                    "bairro": "Bela Vista",
+                    "localidade": "São Paulo",
+                    "uf": "SP",
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = PostalCodeClient(http_client=http_client, base_url=template)
+            result = await client.lookup_postal_code("01310-100")
+
+        assert requested_urls == ["https://viacep.com.br/ws/01310100/json/"]
+        assert result is not None
+        assert result.postal_code == "01310100"
+        assert result.city == "São Paulo"
+        assert result.state == "SP"
+        assert result.neighborhood == "Bela Vista"
+        assert result.street == "Avenida Paulista"
+
+    @pytest.mark.parametrize("erro_value", [True, "true", "True"])
+    async def test_viacep_http_200_erro_returns_none(self, erro_value: bool | str) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"erro": erro_value})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = PostalCodeClient(
+                http_client=http_client,
+                base_url="https://viacep.com.br/ws/{cep}/json/",
+            )
+            assert await client.lookup_postal_code("99999999") is None
+
+    async def test_intake_form_with_viacep_template_success_and_not_found(
+        self, asgi_client, flow_simulator
+    ) -> None:
+        def viacep_handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == "https://viacep.com.br/ws/01310100/json/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "cep": "01310-100",
+                        "logradouro": "Avenida Paulista",
+                        "bairro": "Bela Vista",
+                        "localidade": "São Paulo",
+                        "uf": "SP",
+                    },
+                )
+            return httpx.Response(200, json={"erro": True})
+
+        viacep_http_client = httpx.AsyncClient(transport=httpx.MockTransport(viacep_handler))
+        previous_http_client = app.state.http_client
+        app.state.http_client = viacep_http_client
+        app.state.settings = Settings(
+            _env_file=None,
+            postal_code_api_base_url="https://viacep.com.br/ws/{cep}/json/",
+        )
+        try:
+            init = await _post_encrypted(asgi_client, flow_simulator, {"action": "INIT"})
+            intake = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "welcome_menu",
+                    "data": {"menu_choice": "document_intake", "ctx": init["data"]["ctx"]},
+                },
+            )
+            not_found = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "intake_form",
+                    "data": {
+                        "full_name": "Maria Souza",
+                        "cpf": "529.982.247-25",
+                        "postal_code": "99999999",
+                        "ctx": intake["data"]["ctx"],
+                    },
+                },
+            )
+            assert not_found["screen"] == "intake_form"
+            assert not_found["data"]["error_field"] == "postal_code"
+            assert "not found" in not_found["data"]["error_message"].lower()
+
+            ok = await _post_encrypted(
+                asgi_client,
+                flow_simulator,
+                {
+                    "action": "data_exchange",
+                    "screen": "intake_form",
+                    "data": {
+                        "full_name": "Maria Souza",
+                        "cpf": "529.982.247-25",
+                        "postal_code": "01310-100",
+                        "ctx": intake["data"]["ctx"],
+                    },
+                },
+            )
+            assert ok["screen"] == "upload_doc"
+            assert json.loads(ok["data"]["ctx"])["a"] == "São Paulo/SP"
+        finally:
+            app.state.http_client = previous_http_client
+            await viacep_http_client.aclose()
 
 
 class TestFlowSchemaAndRepoHygiene:
